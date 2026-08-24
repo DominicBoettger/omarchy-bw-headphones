@@ -11,6 +11,7 @@ Dependencies: python3 and python-dbus. Both are hard dependencies of omarchy
 by way of uwsm, so present on every install. Deliberately NO gi/GLib: the
 Value property is polled instead of subscribing to signals.
 """
+import fcntl
 import json
 import os
 import socket
@@ -774,7 +775,22 @@ def main():
                      "reason": "No headphones selected"}
         log("no identity configured; scan/use available")
 
+    # Only one daemon may run. Unlinking a socket that another daemon still
+    # holds would leave that one alive with the adapter's discovery claimed --
+    # which then makes every scan in the new daemon fail with InProgress. A
+    # flock is held for the process's lifetime and released by the kernel even
+    # if we are killed, so a stale lock cannot lock us out.
+    lock_path = SOCKET + ".lock"
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another daemon is already running; exiting")
+        return 0
+    globals()["_lock_fd"] = lock_fd           # keep the fd (and the lock) alive
+
     if os.path.exists(SOCKET):
+        # Safe now: the lock proves nobody else is serving it.
         os.unlink(SOCKET)
     # chmod after bind leaves a window where the socket is world-writable.
     old_umask = os.umask(0o177)
