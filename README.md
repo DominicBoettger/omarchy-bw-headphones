@@ -32,19 +32,19 @@ omarchy plugin add https://github.com/DominicBoettger/omarchy-bw-headphones.git 
 ```
 
 Then open the panel, click **Select headphones**, let it scan and pick your
-device. The choice is stored in `~/.config/bwtray/config.json`.
+device. The choice is stored in `~/.config/omarchy-headphones/config.json`.
 
 ### Removal
 
 ```bash
-omarchy plugin remove dob.bwtray
+omarchy plugin remove dob.headphones
 ```
 
 Two things are left behind on purpose and can be deleted by hand:
 
-- `~/.config/bwtray/config.json` — the selected device
-- the `bwtrayd` background process, which exits at the next logout, or
-  immediately with `pkill -f bin/bwtrayd`
+- `~/.config/omarchy-headphones/config.json` — the selected device
+- the `hpd` background process, which exits at the next logout, or
+  immediately with `pkill -f bin/hpd`
 
 If you added the keyboard shortcut below, remove that line from
 `~/.config/hypr/bindings.lua` as well.
@@ -55,7 +55,7 @@ Optional, in `~/.config/hypr/bindings.lua`:
 
 ```lua
 o.bind("SUPER + ALT + N", "Cycle ANC",
-       os.getenv("HOME") .. "/.config/omarchy/plugins/dob.bwtray/bin/bwctl anc cycle")
+       os.getenv("HOME") .. "/.config/omarchy/plugins/dob.headphones/bin/hpctl anc cycle")
 ```
 
 ## Usage
@@ -79,19 +79,19 @@ icon disappears.
 Everything works without the UI as well:
 
 ```bash
-BW=~/.config/omarchy/plugins/dob.bwtray/bin
+HP=~/.config/omarchy/plugins/dob.headphones/bin
 
-$BW/bwctl scan                  # headphones in range
-$BW/bwctl use d1b57b94          # select a device
-$BW/bwctl state                 # full state as JSON
-$BW/bwctl anc on|off|passthrough|cycle
-$BW/bwctl bass 30               # tenths of a dB, -60 to 60
-$BW/bwctl treble -20
-$BW/bwctl eqset 40 0            # bass and treble together
-$BW/bwctl devices
-$BW/bwctl connect MAC
-$BW/bwctl disconnect MAC
-$BW/bwctl forget MAC --confirm
+$HP/hpctl scan                  # headphones in range
+$HP/hpctl use d1b57b94          # select a device
+$HP/hpctl state                 # full state as JSON
+$HP/hpctl anc on|off|passthrough|cycle
+$HP/hpctl bass 30               # tenths of a dB, -60 to 60
+$HP/hpctl treble -20
+$HP/hpctl eqset 40 0            # bass and treble together
+$HP/hpctl devices
+$HP/hpctl connect MAC
+$HP/hpctl disconnect MAC
+$HP/hpctl forget MAC --confirm
 ```
 
 ## Supported models
@@ -126,10 +126,10 @@ because that variant is not implemented.
 ## How it works
 
 ```
-Panel.qml  --process-->  bin/bwctl  --socket-->  bin/bwtrayd  --D-Bus-->  BlueZ
+Panel.qml  --process-->  bin/hpctl  --socket-->  bin/hpd  --D-Bus-->  BlueZ
 ```
 
-`bwtrayd` holds the connection permanently. That is a necessity rather than a
+`hpd` holds the connection permanently. That is a necessity rather than a
 convenience: BlueZ ties device discovery and notification subscriptions to the
 caller's D-Bus connection, so a process that ends after each command loses
 both. The daemon starts on demand.

@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 """
-bwctl -- Client fuer bwtrayd. Standard library only.
+hpctl -- Client fuer hpd. Standard library only.
 
 Starts the daemon on demand so callers need not care.
 
-  bwctl state [--refresh]        full state
-  bwctl poll                     fast-changing values only
-  bwctl anc off|on|passthrough|auto|low|high|cycle
-  bwctl bass N | treble N        -60..60 (tenths of a dB)
-  bwctl eqset BASS TREBLE        both in one call
-  bwctl bands a,b,c              multiband EQ
-  bwctl bypass on|off
-  bwctl wearsensor on|off
-  bwctl sleeptimer N
-  bwctl buttonmode anc|voice|anc+voice
-  bwctl scan [SEKUNDEN]          list B&W devices in range
-  bwctl use IDENTITY             select a device and persist it
-  bwctl devices
-  bwctl connect MAC | disconnect MAC
-  bwctl forget MAC --confirm
-  bwctl events | ping
+  hpctl state [--refresh]        full state
+  hpctl poll                     fast-changing values only
+  hpctl anc off|on|passthrough|auto|low|high|cycle
+  hpctl bass N | treble N        -60..60 (tenths of a dB)
+  hpctl eqset BASS TREBLE        both in one call
+  hpctl bands a,b,c              multiband EQ
+  hpctl bypass on|off
+  hpctl wearsensor on|off
+  hpctl sleeptimer N
+  hpctl buttonmode anc|voice|anc+voice
+  hpctl scan [SEKUNDEN]          list B&W devices in range
+  hpctl use IDENTITY             select a device and persist it
+  hpctl devices
+  hpctl connect MAC | disconnect MAC
+  hpctl forget MAC --confirm
+  hpctl events | ping
 """
 import json
 import os
@@ -31,7 +31,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOCKET = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
-    "bwtray.sock")
+    "headphones.sock")
 
 
 def send(req, autostart=True):
@@ -51,9 +51,9 @@ def send(req, autostart=True):
             return json.loads(buf.decode() or "{}")
         except (FileNotFoundError, ConnectionRefusedError):
             if attempt == 2 or not autostart:
-                return {"ok": False, "error": "bwtrayd is not running"}
+                return {"ok": False, "error": "hpd is not running"}
             subprocess.Popen(
-                [sys.executable, os.path.join(HERE, "bwtrayd")],
+                [sys.executable, os.path.join(HERE, "hpd")],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True)
             for _ in range(40):
@@ -62,7 +62,7 @@ def send(req, autostart=True):
                     break
         except socket.timeout:
             return {"ok": False, "error": "timeout"}
-    return {"ok": False, "error": "cannot reach bwtrayd"}
+    return {"ok": False, "error": "cannot reach hpd"}
 
 
 def main():
@@ -90,7 +90,7 @@ def main():
             return err("use needs an identity, e.g. d1b57b94")
         req["identity"] = args[0]
     elif cmd == "eqset":
-        # bwctl eqset 40 0   -> bass 40, treble 0
+        # hpctl eqset 40 0   -> bass 40, treble 0
         if len(args) < 2:
             return err("eqset needs two values: bass treble")
         req["bass"], req["treble"] = int(args[0]), int(args[1])

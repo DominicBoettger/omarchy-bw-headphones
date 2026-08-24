@@ -1,4 +1,4 @@
-// Pure logic for the bwtray panel. No QML state, so it stays testable and
+// Pure logic for the headphones panel. No QML state, so it stays testable and
 // Panel.qml is left with presentation only.
 
 // Bar glyph by ANC mode.

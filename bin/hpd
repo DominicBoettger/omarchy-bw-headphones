@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bwtrayd -- holds the BLE control connection to a B&W headphone and offers
+hpd -- holds the BLE control connection to a B&W headphone and offers
 it over a Unix socket.
 
 Why a daemon rather than one process per command: BlueZ ties discovery and
@@ -21,16 +21,16 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import bwproto as P                                   # noqa: E402
+import protocol as P                                   # noqa: E402
 
 import dbus                                           # noqa: E402
 
 CONFIG = os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
-    "bwtray", "config.json")
+    "omarchy-headphones", "config.json")
 SOCKET = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
-    "bwtray.sock")
+    "headphones.sock")
 
 # Harmless read used to invalidate the cached notification value between two
 # identical requests. Must be a command no caller reads for its own sake.
@@ -44,7 +44,7 @@ I_PROPS = "org.freedesktop.DBus.Properties"
 
 
 def log(*a):
-    print("[bwtrayd]", *a, file=sys.stderr, flush=True)
+    print("[hpd]", *a, file=sys.stderr, flush=True)
 
 
 class Device:

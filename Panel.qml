@@ -6,17 +6,17 @@ import qs.Ui
 import "Model.js" as Model
 
 // Bar button plus popup for controlling a Bowers & Wilkins headphone.
-// The actual BLE work lives in bin/bwtrayd: BlueZ ties discovery and notify
+// The actual BLE work lives in bin/hpd: BlueZ ties discovery and notify
 // subscriptions to the caller's D-Bus connection, so a process that ends
-// after each command loses both. This panel only talks to bin/bwctl.
+// after each command loses both. This panel only talks to bin/hpctl.
 Panel {
   id: root
-  moduleName: "dob.bwtray"
-  ipcTarget: "dob.bwtray"
+  moduleName: "dob.headphones"
+  ipcTarget: "dob.headphones"
 
   readonly property string binDir: Quickshell.env("HOME")
-      + "/.config/omarchy/plugins/dob.bwtray/bin"
-  readonly property string bwctl: binDir + "/bwctl"
+      + "/.config/omarchy/plugins/dob.headphones/bin"
+  readonly property string hpctl: binDir + "/hpctl"
 
   property var st: ({})
   property bool busy: false
@@ -54,8 +54,8 @@ Panel {
   // only on open and rarely in the background.
   function refresh(full) {
     if (stateProc.running) return
-    stateProc.command = full ? [bwctl, "state", "--refresh", "--compact"]
-                             : [bwctl, "poll", "--compact"]
+    stateProc.command = full ? [hpctl, "state", "--refresh", "--compact"]
+                             : [hpctl, "poll", "--compact"]
     stateProc.running = true
   }
   function poll() { refresh(false) }
@@ -121,7 +121,7 @@ Panel {
     if (scanProc.running) return
     root.scanning = true
     root.scanResults = []
-    scanProc.command = [bwctl, "scan", "12", "--compact"]
+    scanProc.command = [hpctl, "scan", "12", "--compact"]
     scanProc.running = true
   }
 
@@ -151,7 +151,7 @@ Panel {
     if (actionProc.running) return
     root.busy = true
     root.lastError = ""
-    actionProc.command = [bwctl].concat(args).concat(["--compact"])
+    actionProc.command = [hpctl].concat(args).concat(["--compact"])
     actionProc.running = true
   }
 
@@ -238,7 +238,7 @@ Panel {
   onOpenedChanged: if (opened) refresh(true)
 
   IpcHandler {
-    target: "dob.bwtray.anc"
+    target: "dob.headphones.anc"
     function cycle(): void { root.cycleAnc() }
     function off(): void { root.setAnc("off") }
     function on(): void { root.setAnc("on") }

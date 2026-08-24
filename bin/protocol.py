@@ -1,5 +1,5 @@
 """
-bwproto -- wire protocol for Bowers & Wilkins Px/Pi headphones.
+protocol -- wire protocol for Bowers & Wilkins Px/Pi headphones.
 
 Standard library only.
 """
