@@ -3,7 +3,7 @@
 Bar widget for [Omarchy](https://omarchy.org/) that controls Bowers & Wilkins
 headphones of the Px and Pi series.
 
-![The panel](screenshot.png)
+![The panel](preview.png)
 
 ## Features
 
