@@ -136,10 +136,39 @@ both. The daemon starts on demand.
 
 ## A note on security
 
+### The headphones themselves
+
 The control service of these headphones requires no authentication. Anyone in
-radio range can change settings on any device of this series. The plugin
-therefore pins its target device to an identifier from the advertisement and
-refuses every change while no device has been selected.
+radio range can change settings on any device of this series. That is a
+property of the hardware, not of this plugin. What the plugin can do is not
+make it worse: it pins its target device to an identifier from the
+advertisement and refuses every change while no device has been selected.
+
+### The local socket
+
+The panel talks to a small background daemon over a unix socket in
+`$XDG_RUNTIME_DIR`, because BlueZ ties an active scan and GATT notifications to
+the D-Bus connection that started them -- a one-shot command cannot hold that
+state. The socket is created with a `0600` umask, so there is no window in
+which it is more permissive than intended, and the daemon additionally checks
+`SO_PEERCRED` and serves only its own uid.
+
+Every request is a single JSON line, capped at 64 KiB. Values that reach the
+radio are range-checked before they get there: EQ values against the
+protocol's own limits, the multiband array against the wire format's maximum
+of 15 entries, the sleep timer to 0-240 minutes, a scan to at most 30 seconds
+because it holds the radio for its whole duration. Removing a paired device
+requires an explicit `confirm`.
+
+The daemon has no privileges beyond the user's own, opens no network socket
+and writes exactly one file. That file is written through a fresh temporary
+file opened `O_NOFOLLOW|O_EXCL` and then renamed over the target, so a symlink
+planted at the config path is replaced rather than followed.
+
+Anything running as your user can reach the socket. Guarding against that
+would mean guarding against a process that could equally read the config, kill
+the daemon or drive BlueZ directly, so the boundary is deliberately the user
+account.
 
 ## License
 

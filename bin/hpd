@@ -43,6 +43,37 @@ I_CHR = "org.bluez.GattCharacteristic1"
 I_PROPS = "org.freedesktop.DBus.Properties"
 
 
+def write_config(data):
+    """Write the config without ever following a symlink.
+
+    A plain open(CONFIG, "w") truncates whatever the path points at. If
+    anything running as this user can drop a symlink there first, that is an
+    arbitrary-file-overwrite primitive. Writing a fresh temp file with
+    O_NOFOLLOW|O_EXCL and renaming over the target avoids both that and a
+    half-written config if we die mid-write: os.replace on a symlink replaces
+    the link itself, not what it points to.
+    """
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".new"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, CONFIG)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def log(*a):
     print("[hpd]", *a, file=sys.stderr, flush=True)
 
@@ -170,10 +201,7 @@ class Device:
         self.address = None
         self.state = {"ok": False, "connected": False,
                       "reason": "switching device"}
-        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-        with open(CONFIG, "w") as fh:
-            json.dump({"identity": identity.hex()}, fh, indent=2)
-            fh.write("\n")
+        write_config({"identity": identity.hex()})
         return self.connect()
 
     def find(self, seconds=8):
@@ -497,10 +525,21 @@ class Device:
         return None, None
 
 
+# One request is a single JSON line. Real ones are well under a kilobyte;
+# the cap only exists so a peer cannot make us buffer without end.
+MAX_REQUEST = 64 * 1024
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
-        line = self.rfile.readline()
+        if not self.same_user():
+            self.reply({"ok": False, "error": "refused: different user"})
+            return
+        line = self.rfile.readline(MAX_REQUEST + 1)
         if not line:
+            return
+        if len(line) > MAX_REQUEST or not line.endswith(b"\n"):
+            self.reply({"ok": False, "error": "request too large"})
             return
         try:
             req = json.loads(line)
@@ -511,6 +550,23 @@ class Handler(socketserver.StreamRequestHandler):
             self.reply(self.server.dispatch(req))
         except Exception as exc:                       # noqa: BLE001
             self.reply({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    def same_user(self):
+        """Only serve the user who owns the daemon.
+
+        The socket already sits 0600 inside XDG_RUNTIME_DIR, so this is a
+        second lock on the same door -- but it is the check that actually
+        states the intent, and it still holds if the socket ever lands
+        somewhere more permissive.
+        """
+        try:
+            creds = self.connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED,
+                struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", creds)
+        except (OSError, struct.error):
+            return False
+        return uid == os.getuid()
 
     def reply(self, obj):
         self.wfile.write((json.dumps(obj) + "\n").encode())
@@ -598,7 +654,12 @@ class Server(socketserver.ThreadingUnixStreamServer):
             return out
 
         if cmd == "bands":
-            vals = [int(x) for x in req.get("values") or []]
+            raw = req.get("values") or []
+            # mp_array only encodes a fixarray; reject early instead of
+            # converting an arbitrarily long list first.
+            if not isinstance(raw, list) or len(raw) > 15:
+                return {"ok": False, "error": "expected at most 15 values"}
+            vals = [int(x) for x in raw]
             if any(not P.EQ_MIN <= v <= P.EQ_MAX for v in vals):
                 return {"ok": False, "error": "value out of range"}
             m = d.request("SetUserEQValues", P.mp_array(vals))
@@ -616,7 +677,10 @@ class Server(socketserver.ThreadingUnixStreamServer):
                     "error": P.ERRORS.get(m.get("error"))}
 
         if cmd == "sleeptimer":
-            m = d.request("SetSleepTimer", P.mp_uint(int(req.get("value", 0))))
+            mins = int(req.get("value", 0))
+            if not 0 <= mins <= 240:
+                return {"ok": False, "error": "value must be 0..240 minutes"}
+            m = d.request("SetSleepTimer", P.mp_uint(mins))
             return {"ok": not m.get("error"),
                     "error": P.ERRORS.get(m.get("error"))}
 
@@ -660,7 +724,10 @@ class Server(socketserver.ThreadingUnixStreamServer):
             return {"ok": True, "events": d.events[-5:]}
 
         if cmd == "scan":
-            return {"ok": True, "devices": d.survey(int(req.get("seconds", 12)))}
+            # A scan holds the radio and blocks this daemon for its duration,
+            # so the value a caller passes is clamped rather than trusted.
+            secs = max(1, min(30, int(req.get("seconds", 12))))
+            return {"ok": True, "devices": d.survey(secs)}
 
         if cmd == "use":
             try:
@@ -709,8 +776,12 @@ def main():
 
     if os.path.exists(SOCKET):
         os.unlink(SOCKET)
-    srv = Server(SOCKET, dev)
-    os.chmod(SOCKET, 0o600)
+    # chmod after bind leaves a window where the socket is world-writable.
+    old_umask = os.umask(0o177)
+    try:
+        srv = Server(SOCKET, dev)
+    finally:
+        os.umask(old_umask)
     log(f"Socket {SOCKET}")
 
     def keepalive():
