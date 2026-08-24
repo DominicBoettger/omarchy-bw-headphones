@@ -34,6 +34,21 @@ omarchy plugin add https://github.com/DominicBoettger/omarchy-bw-headphones.git 
 Then open the panel, click **Select headphones**, let it scan and pick your
 device. The choice is stored in `~/.config/bwtray/config.json`.
 
+### Removal
+
+```bash
+omarchy plugin remove dob.bwtray
+```
+
+Two things are left behind on purpose and can be deleted by hand:
+
+- `~/.config/bwtray/config.json` — the selected device
+- the `bwtrayd` background process, which exits at the next logout, or
+  immediately with `pkill -f bin/bwtrayd`
+
+If you added the keyboard shortcut below, remove that line from
+`~/.config/hypr/bindings.lua` as well.
+
 ### Keyboard shortcut
 
 Optional, in `~/.config/hypr/bindings.lua`:
