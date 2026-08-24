@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""
+bwtrayd -- holds the BLE control connection to a B&W headphone and offers
+it over a Unix socket.
+
+Why a daemon rather than one process per command: BlueZ ties discovery and
+notify subscriptions to the caller's D-Bus connection. A process that ends
+after the command loses both immediately.
+
+Dependencies: python3 and python-dbus. Both are hard dependencies of omarchy
+by way of uwsm, so present on every install. Deliberately NO gi/GLib: the
+Value property is polled instead of subscribing to signals.
+"""
+import json
+import os
+import socket
+import socketserver
+import struct
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bwproto as P                                   # noqa: E402
+
+import dbus                                           # noqa: E402
+
+CONFIG = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "bwtray", "config.json")
+SOCKET = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+    "bwtray.sock")
+
+# Harmless read used to invalidate the cached notification value between two
+# identical requests. Must be a command no caller reads for its own sake.
+BARRIER = "GetMACAddress"
+
+BLUEZ = "org.bluez"
+ADAPTER = "/org/bluez/hci0"
+I_DEV = "org.bluez.Device1"
+I_CHR = "org.bluez.GattCharacteristic1"
+I_PROPS = "org.freedesktop.DBus.Properties"
+
+
+def log(*a):
+    print("[bwtrayd]", *a, file=sys.stderr, flush=True)
+
+
+class Device:
+    """One held control connection to exactly one headphone."""
+
+    def __init__(self, identity):
+        self.identity = identity
+        self.bus = dbus.SystemBus()
+        self.om = dbus.Interface(self.bus.get_object(BLUEZ, "/"),
+                                 "org.freedesktop.DBus.ObjectManager")
+        self.adapter = dbus.Interface(self.bus.get_object(BLUEZ, ADAPTER),
+                                      "org.bluez.Adapter1")
+        self.path = None
+        self.chars = {}
+        self.fp_code = None
+        self.address = None
+        self.lock = threading.Lock()
+        self.state = {"ok": False, "connected": False,
+                      "configured": bool(identity),
+                      "reason": "not connected yet"}
+        self.events = []
+        # Last sent (ns, cmd). Needed because the Value property cannot
+        # distinguish two identical consecutive replies.
+        self.last_cmd = None
+
+    @property
+    def product(self):
+        """Always derived from the product code, so it cannot go stale."""
+        return P.FP_CODES.get(self.fp_code or "")
+
+    # ---------- Connecting ----------
+
+    def _objects(self):
+        try:
+            return self.om.GetManagedObjects()
+        except dbus.DBusException:
+            return {}
+
+    def _match(self, props):
+        code = None
+        if not self.identity:
+            return False, None
+        for _cid, val in (props.get("ManufacturerData") or {}).items():
+            b = bytes(val)
+            idx = b.find(b"FP")
+            if idx >= 0 and len(b) >= idx + 7:
+                code = bytes(b[idx:idx + 7]).decode("ascii", "ignore")
+            if len(b) >= 13 and b[9:13] == self.identity:
+                return True, code
+        return False, code
+
+    def survey(self, seconds=12):
+        """List every B&W device in range, without filtering by identity.
+
+        Needs no configuration -- this is how one finds out which identity
+        to configure in the first place.
+        """
+        # BlueZ keeps device objects cached after they disappear. Without
+        # pruning, the scan lists devices that are gone and someone picks
+        # one that never answers. Paired and connected ones are left alone.
+        for path, ifaces in list(self._objects().items()):
+            d = ifaces.get(I_DEV)
+            if d and not d.get("Paired") and not d.get("Connected"):
+                try:
+                    self.adapter.RemoveDevice(path)
+                except dbus.DBusException:
+                    pass
+        try:
+            self.adapter.SetDiscoveryFilter({"Transport": "le",
+                                             "DuplicateData": True})
+        except dbus.DBusException:
+            pass
+        try:
+            self.adapter.StartDiscovery()
+        except dbus.DBusException:
+            pass
+        seen = {}
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            for path, ifaces in self._objects().items():
+                d = ifaces.get(I_DEV)
+                if not d:
+                    continue
+                code = ident = None
+                for _cid, val in (d.get("ManufacturerData") or {}).items():
+                    b = bytes(val)
+                    idx = b.find(b"FP")
+                    if idx >= 0 and len(b) >= idx + 7:
+                        code = bytes(b[idx:idx + 7]).decode("ascii", "ignore")
+                    if len(b) >= 13:
+                        ident = b[9:13].hex()
+                if not code and str(d.get("Name", "")) != P.ADVERT_NAME:
+                    continue
+                if ident:
+                    rssi = d.get("RSSI")
+                    prev = seen.get(ident, {})
+                    seen[ident] = {
+                        "identity": ident,
+                        "fpCode": code or prev.get("fpCode"),
+                        "product": P.FP_CODES.get(code or "")
+                                   or prev.get("product"),
+                        "address": str(d.get("Address")),
+                        "rssi": int(rssi) if rssi is not None
+                                else prev.get("rssi"),
+                        "live": rssi is not None or prev.get("live", False),
+                        "current": ident == (self.identity or b"").hex(),
+                    }
+            time.sleep(1)
+        try:
+            self.adapter.StopDiscovery()
+        except dbus.DBusException:
+            pass
+        # Only what actually advertised. Cache leftovers are dropped.
+        present = [v for v in seen.values() if v.get("live")]
+        return sorted(present, key=lambda x: -(x["rssi"] or -999))
+
+    def use(self, identity):
+        """Switch to a different device and persist the choice."""
+        self.identity = identity
+        self.path = None
+        self.chars = {}
+        self.fp_code = None
+        self.address = None
+        self.state = {"ok": False, "connected": False,
+                      "reason": "switching device"}
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w") as fh:
+            json.dump({"identity": identity.hex()}, fh, indent=2)
+            fh.write("\n")
+        return self.connect()
+
+    def find(self, seconds=8):
+        for path, ifaces in self._objects().items():
+            d = ifaces.get(I_DEV)
+            if d:
+                ok, code = self._match(d)
+                if ok and d.get("Connected"):
+                    self.path = path
+                    self.fp_code = code or self.fp_code
+                    self.address = str(d.get("Address"))
+                    return True
+        try:
+            self.adapter.SetDiscoveryFilter({"Transport": "le",
+                                             "DuplicateData": True})
+        except dbus.DBusException:
+            pass
+        try:
+            self.adapter.StartDiscovery()
+        except dbus.DBusException as e:
+            log("StartDiscovery:", e.get_dbus_name())
+        deadline = time.time() + seconds
+        found = False
+        while time.time() < deadline and not found:
+            for path, ifaces in self._objects().items():
+                d = ifaces.get(I_DEV)
+                if not d:
+                    continue
+                ok, code = self._match(d)
+                if ok:
+                    self.path, self.fp_code = path, code
+                    self.address = str(d.get("Address"))
+                    found = True
+                    break
+            if not found:
+                time.sleep(1)
+        try:
+            self.adapter.StopDiscovery()
+        except dbus.DBusException:
+            pass
+        return found
+
+    def connect(self, timeout=20):
+        if not self.identity:
+            self.state = {"ok": False, "connected": False, "configured": False,
+                          "reason": "No headphones selected"}
+            return False
+        if not self.path and not self.find():
+            self.state = {"ok": False, "connected": False,
+                          "configured": bool(self.identity),
+                          "reason": "headphones not found"}
+            return False
+        dev = dbus.Interface(self.bus.get_object(BLUEZ, self.path), I_DEV)
+        props = dbus.Interface(self.bus.get_object(BLUEZ, self.path), I_PROPS)
+        try:
+            if not props.Get(I_DEV, "Connected"):
+                dev.Connect()
+        except dbus.DBusException as e:
+            self.state = {"ok": False, "connected": False,
+                          "configured": bool(self.identity),
+                          "reason": f"connect failed: "
+                                    f"{e.get_dbus_name()}"}
+            return False
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if props.Get(I_DEV, "ServicesResolved"):
+                    break
+            except dbus.DBusException:
+                pass
+            time.sleep(0.4)
+        return self._resolve_chars() and self._subscribe()
+
+    def _resolve_chars(self):
+        want = {P.CHR_REQUEST: "req", P.CHR_RESPONSE: "rsp",
+                P.CHR_EVENT: "evt"}
+        self.chars = {}
+        for path, ifaces in self._objects().items():
+            c = ifaces.get(I_CHR)
+            if c and path.startswith(self.path or "\0"):
+                role = want.get(str(c["UUID"]).lower())
+                if role:
+                    self.chars[role] = path
+        if "req" not in self.chars or "rsp" not in self.chars:
+            self.state = {"ok": False, "connected": False,
+                          "configured": bool(self.identity),
+                          "reason": "control service not visible"}
+            return False
+        return True
+
+    def _subscribe(self):
+        for role in ("rsp", "evt"):
+            p = self.chars.get(role)
+            if not p:
+                continue
+            try:
+                dbus.Interface(self.bus.get_object(BLUEZ, p),
+                               I_CHR).StartNotify()
+            except dbus.DBusException as e:
+                if "InProgress" not in e.get_dbus_name():
+                    log(f"StartNotify {role}:", e.get_dbus_name())
+        return True
+
+    # ---------- Request / response ----------
+
+    def _value(self, role):
+        p = self.chars.get(role)
+        if not p:
+            return b""
+        try:
+            v = dbus.Interface(self.bus.get_object(BLUEZ, p),
+                               I_PROPS).Get(I_CHR, "Value")
+            return bytes(v or b"")
+        except dbus.DBusException:
+            return b""
+
+    def request(self, name, payload=b"", timeout=2.5):
+        """Write a command and wait for the matching reply.
+
+        BlueZ stores only the *last* notified value in the Value property,
+        so two identical consecutive replies are indistinguishable. When the
+        same command repeats, a harmless different query is sent first to
+        guarantee the cached value changes.
+        """
+        with self.lock:
+            if "req" not in self.chars:
+                return {"error": -1, "reason": "not connected"}
+            # The barrier must be a command that nothing else reads,
+            # otherwise its reply is mistaken for the real one.
+            if self.last_cmd == P.CMD[name] and name != BARRIER:
+                self._raw(BARRIER, b"", 1.0)
+            self.last_cmd = P.CMD[name]
+            return self._raw(name, payload, timeout)
+
+    def _raw(self, name, payload, timeout):
+            frame = P.pack(name, payload)
+            before = self._value("rsp")
+            try:
+                dbus.Interface(self.bus.get_object(BLUEZ, self.chars["req"]),
+                               I_CHR).WriteValue(
+                    dbus.Array([dbus.Byte(b) for b in frame], signature="y"),
+                    dbus.Dictionary({}, signature="sv"))
+            except dbus.DBusException as e:
+                self.chars = {}
+                return {"error": -1, "reason": e.get_dbus_name()}
+            ns, cid = P.CMD[name]
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                time.sleep(0.03)
+                val = self._value("rsp")
+                if not val or val == before:
+                    continue
+                msg = P.unpack(val)
+                if msg and msg["namespace"] == ns and msg["command_id"] == cid:
+                    return msg
+                before = val
+            return {"error": -2, "reason": "no reply"}
+
+    def get(self, name, default=None):
+        m = self.request(name)
+        if m.get("error"):
+            return default, m
+        return m.get("payload"), m
+
+    def drain_events(self):
+        val = self._value("evt")
+        if not val:
+            return
+        msg = P.unpack(val)
+        if msg and (not self.events or self.events[-1] != msg):
+            self.events.append(msg)
+            del self.events[:-10]
+
+    # ---------- State ----------
+
+    def poll(self):
+        """Only the fast-changing values. Six queries instead of 28.
+
+        Falls back to a full refresh while the cache is still cold. Without
+        that, the first few seconds after a daemon start hand out a state
+        without device name or supported ANC modes, and the panel renders
+        looking broken.
+        """
+        if not self.identity:
+            return self.state
+        if "req" not in self.chars and not self.connect():
+            return self.state
+        if not self.state.get("name") or not self.state.get("ancSupported"):
+            return self.refresh()
+        st = dict(self.state)
+        st["configured"] = bool(self.identity)
+        anc_map = P.PRODUCT_ANC.get(self.product) or {}
+        names = {v: k for k, v in anc_map.items()}
+        anc, m = self.get("GetAncModeState")
+        st["ok"] = True
+        st["standby"] = m.get("error") == 2
+        if anc is not None:
+            st["anc"] = names.get(anc)
+        for key, cmd, conv in (("battery", "GetBatteryPercentage", int),
+                               ("charging", "GetChargingStatus", bool)):
+            v, mm = self.get(cmd)
+            if v is not None and not mm.get("error"):
+                st[key] = conv(v)
+        codec, _ = self.get("GetCurrentCodec")
+        st["codec"] = self.codec_name(codec)
+        src_, _ = self.get("GetCurrentAudioSource")
+        st["source"] = self.source_name(src_)
+        eq = dict(st.get("eq") or {})
+        if eq.get("kind") == "bass_treble":
+            b, mb = self.get("GetCurrentBass")
+            t, mt = self.get("GetCurrentTreble")
+            if not mb.get("error"):
+                eq["bass"] = b
+            if not mt.get("error"):
+                eq["treble"] = t
+            st["eq"] = eq
+        self.state = st
+        return st
+
+    @staticmethod
+    def codec_name(value):
+        if value in P.CODECS:
+            return P.CODECS[value]
+        return f"Codec {value}" if value else None
+
+    @staticmethod
+    def source_name(value):
+        if value in P.SOURCES:
+            return P.SOURCES[value]
+        # A2DP 1 has a value we do not know; anything non-zero is an active
+        # source, so do not report "no audio".
+        return "A2DP" if value else None
+
+    def refresh(self):
+        if not self.identity:
+            return self.state
+        if "req" not in self.chars and not self.connect():
+            return self.state
+        anc_map = P.PRODUCT_ANC.get(self.product) or {}
+        anc_names = {v: k for k, v in anc_map.items()}
+        st = {
+            "ok": True,
+            "configured": True,
+            "identity": self.identity.hex(),
+            "address": self.address,
+            "product": self.product,
+            "fpCode": self.fp_code,
+            "multipoint": self.product in P.MULTIPOINT,
+        }
+        anc, m = self.get("GetAncModeState")
+        st["standby"] = m.get("error") == 2
+        st["anc"] = anc_names.get(anc)
+        st["ancSupported"] = sorted(anc_map)
+        for key, cmd, conv in (
+            ("name", "GetLocalName", str),
+            ("firmware", "GetSoftwareVersion", str),
+            ("battery", "GetBatteryPercentage", int),
+            ("charging", "GetChargingStatus", bool),
+            ("sleepTimer", "GetSleepTimer", int),
+            ("wearSensor", "GetWearSensorEnabled", bool),
+            ("buttonMode", "GetCustomButtonMode", int),
+        ):
+            v, mm = self.get(cmd)
+            if v is not None and not mm.get("error"):
+                try:
+                    st[key] = conv(v)
+                except (TypeError, ValueError):
+                    st[key] = v
+        st["buttonMode"] = P.BUTTON_MODES.get(st.get("buttonMode"))
+        codec, _ = self.get("GetCurrentCodec")
+        st["codec"] = self.codec_name(codec)
+        src_, _ = self.get("GetCurrentAudioSource")
+        st["source"] = self.source_name(src_)
+
+        eq_kind = P.PRODUCT_EQ.get(self.product)
+        eq = {"kind": eq_kind, "min": P.EQ_MIN, "max": P.EQ_MAX}
+        if eq_kind == "bass_treble":
+            b, mb = self.get("GetCurrentBass")
+            t, mt = self.get("GetCurrentTreble")
+            if not mb.get("error"):
+                eq["bass"] = b
+            if not mt.get("error"):
+                eq["treble"] = t
+        elif eq_kind == "multiband":
+            v, mv = self.get("GetUserEQValues")
+            if not mv.get("error") and isinstance(v, list):
+                eq["bands"] = v
+            byp, mbp = self.get("GetUserEQBypass")
+            if not mbp.get("error"):
+                eq["bypass"] = bool(byp)
+        st["eq"] = eq
+
+        st["devices"] = self.paired_devices()
+        self.drain_events()
+        self.state = st
+        return st
+
+    def paired_devices(self):
+        out = []
+        size, ms = self.get("GetPDLSize")
+        n = size if isinstance(size, int) and 0 < size <= 16 else 8
+        for i in range(n):
+            m = self.request("GetPairedDevice", P.mp_uint(i))
+            if m.get("error") or not isinstance(m.get("payload"), dict):
+                continue
+            pl = m["payload"]
+            mac = pl.get(1) or []
+            out.append({
+                "slot": i,
+                "mac": ":".join(f"{b:02X}" for b in mac),
+                "name": pl.get(2) or "",
+                "connected": bool(pl.get(3)),
+            })
+        return out
+
+    def slot_for_mac(self, mac):
+        want = mac.upper().replace("-", ":")
+        for d in self.paired_devices():
+            if d["mac"] == want:
+                return d["slot"], d
+        return None, None
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        line = self.rfile.readline()
+        if not line:
+            return
+        try:
+            req = json.loads(line)
+        except ValueError:
+            self.reply({"ok": False, "error": "invalid JSON"})
+            return
+        try:
+            self.reply(self.server.dispatch(req))
+        except Exception as exc:                       # noqa: BLE001
+            self.reply({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    def reply(self, obj):
+        self.wfile.write((json.dumps(obj) + "\n").encode())
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, path, device):
+        super().__init__(path, Handler)
+        self.device = device
+
+    def dispatch(self, req):
+        d = self.device
+        cmd = req.get("cmd")
+
+        if cmd == "state":
+            if req.get("refresh") or not d.state.get("ok"):
+                return d.refresh()
+            return d.state
+
+        if cmd == "poll":
+            return d.poll()
+
+        if cmd == "anc":
+            mode = req.get("mode")
+            anc_map = P.PRODUCT_ANC.get(d.product) or {}
+            order = [m for m in ("off", "on", "passthrough", "auto",
+                                 "low", "high") if m in anc_map]
+            if mode == "cycle":
+                names = {v: k for k, v in anc_map.items()}
+                cur = d.state.get("anc")
+                if cur not in order:
+                    # Only when the cache holds nothing usable does cycle
+                    # cost an extra read round trip.
+                    live, _ = d.get("GetAncModeState")
+                    cur = names.get(live)
+                mode = order[(order.index(cur) + 1) % len(order)] \
+                    if cur in order else (order[0] if order else None)
+            if mode not in anc_map:
+                return {"ok": False,
+                        "error": f"mode '{mode}' not supported",
+                        "supported": order}
+            m = d.request("SetAncModeState", P.mp_uint(anc_map[mode]))
+            ok = not m.get("error") and m.get("payload") is not False
+            if ok:
+                d.state["anc"] = mode
+            return {"ok": ok, "mode": mode,
+                    "error": None if ok else (P.ERRORS.get(m.get("error"))
+                                              or m.get("reason")
+                                              or "not applied")}
+
+        if cmd in ("bass", "treble"):
+            v = int(req.get("value", 0))
+            if not P.EQ_MIN <= v <= P.EQ_MAX:
+                return {"ok": False,
+                        "error": f"value must be between {P.EQ_MIN} and "
+                                 f"{P.EQ_MAX}"}
+            key = "SetCurrentBass" if cmd == "bass" else "SetCurrentTreble"
+            m = d.request(key, P.mp_int(v))
+            ok = not m.get("error")
+            if ok:
+                d.state.setdefault("eq", {})[cmd] = v
+            return {"ok": ok, cmd: v,
+                    "error": P.ERRORS.get(m.get("error")) if not ok else None}
+
+        if cmd == "eqset":
+            out = {"ok": True}
+            for key, name in (("bass", "SetCurrentBass"),
+                              ("treble", "SetCurrentTreble")):
+                if req.get(key) is None:
+                    continue
+                v = int(req[key])
+                if not P.EQ_MIN <= v <= P.EQ_MAX:
+                    return {"ok": False,
+                            "error": f"{key}: Wert ausserhalb "
+                                     f"{P.EQ_MIN}..{P.EQ_MAX}"}
+                m = d.request(name, P.mp_int(v))
+                if m.get("error"):
+                    return {"ok": False, "error": P.ERRORS.get(m.get("error"))
+                            or m.get("reason")}
+                d.state.setdefault("eq", {})[key] = v
+                out[key] = v
+            return out
+
+        if cmd == "bands":
+            vals = [int(x) for x in req.get("values") or []]
+            if any(not P.EQ_MIN <= v <= P.EQ_MAX for v in vals):
+                return {"ok": False, "error": "value out of range"}
+            m = d.request("SetUserEQValues", P.mp_array(vals))
+            return {"ok": not m.get("error"), "bands": vals,
+                    "error": P.ERRORS.get(m.get("error"))}
+
+        if cmd == "bypass":
+            m = d.request("SetUserEQBypass", P.mp_bool(bool(req.get("on"))))
+            return {"ok": not m.get("error"),
+                    "error": P.ERRORS.get(m.get("error"))}
+
+        if cmd == "wearsensor":
+            m = d.request("SetWearSensorEnabled", P.mp_bool(bool(req.get("on"))))
+            return {"ok": not m.get("error"),
+                    "error": P.ERRORS.get(m.get("error"))}
+
+        if cmd == "sleeptimer":
+            m = d.request("SetSleepTimer", P.mp_uint(int(req.get("value", 0))))
+            return {"ok": not m.get("error"),
+                    "error": P.ERRORS.get(m.get("error"))}
+
+        if cmd == "buttonmode":
+            rev = {v: k for k, v in P.BUTTON_MODES.items()}
+            val = rev.get(req.get("mode"))
+            if val is None:
+                return {"ok": False, "error": "unknown mode",
+                        "supported": sorted(rev)}
+            m = d.request("SetCustomButtonMode", P.mp_uint(val))
+            return {"ok": not m.get("error"),
+                    "error": P.ERRORS.get(m.get("error"))}
+
+        if cmd == "devices":
+            return {"ok": True, "devices": d.paired_devices()}
+
+        if cmd in ("connect", "disconnect", "forget"):
+            mac = req.get("mac")
+            if not mac:
+                return {"ok": False, "error": "mac missing"}
+            slot, entry = d.slot_for_mac(mac)
+            if slot is None:
+                return {"ok": False, "error": f"{mac} not in the list"}
+            if cmd == "forget" and not req.get("confirm"):
+                return {"ok": False, "needsConfirm": True, "target": entry,
+                        "error": "removal requires confirm=true"}
+            key = {"connect": "ConnectDevice",
+                   "disconnect": "DisconnectDevice",
+                   "forget": "DeletePairedDeviceList"}[cmd]
+            m = d.request(key, P.mp_uint(slot))
+            ok = not m.get("error")
+            # Reread the list and return it so the display need not wait
+            # for the next full refresh.
+            devices = d.paired_devices()
+            d.state["devices"] = devices
+            return {"ok": ok, "target": entry, "devices": devices,
+                    "error": P.ERRORS.get(m.get("error")) if not ok else None}
+
+        if cmd == "events":
+            d.drain_events()
+            return {"ok": True, "events": d.events[-5:]}
+
+        if cmd == "scan":
+            return {"ok": True, "devices": d.survey(int(req.get("seconds", 12)))}
+
+        if cmd == "use":
+            try:
+                ident = bytes.fromhex(str(req.get("identity", "")).replace(":", ""))
+            except ValueError:
+                return {"ok": False, "error": "identity must be hex"}
+            if len(ident) != 4:
+                return {"ok": False, "error": "identity needs 4 bytes"}
+            ok = d.use(ident)
+            return {"ok": bool(ok), "identity": ident.hex(),
+                    "product": d.product,
+                    "error": None if ok else d.state.get("reason")}
+
+        if cmd == "ping":
+            return {"ok": True, "connected": "req" in d.chars}
+
+        return {"ok": False, "error": f"unknown command '{cmd}'"}
+
+
+def load_identity():
+    try:
+        with open(CONFIG) as fh:
+            cfg = json.load(fh)
+        return bytes.fromhex(cfg["identity"].replace(":", ""))
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def main():
+    ident = None
+    if len(sys.argv) > 1:
+        ident = bytes.fromhex(sys.argv[1].replace(":", ""))
+    else:
+        ident = load_identity()
+    dev = Device(ident)
+    if ident:
+        log(f"identity {ident.hex()}, connecting ...")
+        dev.connect()
+        log("state:", dev.state.get("reason", "connected"))
+    else:
+        # Do not bail out: "scan" and "use" allow choosing later without
+        # hand-editing a file.
+        dev.state = {"ok": False, "connected": False, "configured": False,
+                     "reason": "No headphones selected"}
+        log("no identity configured; scan/use available")
+
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+    srv = Server(SOCKET, dev)
+    os.chmod(SOCKET, 0o600)
+    log(f"Socket {SOCKET}")
+
+    def keepalive():
+        # Without a selected device there is nothing to hold.
+        # Every connect attempt starts an LE scan. With the headphones off, a
+        # fixed 20s cadence would mean constant radio traffic, hence backoff
+        # up to five minutes -- reset as soon as it succeeds.
+        delay = 20
+        while True:
+            time.sleep(delay)
+            try:
+                if not dev.identity:
+                    delay = 60
+                    continue
+                if "req" in dev.chars:
+                    dev.drain_events()
+                    delay = 20
+                    continue
+                if dev.connect():
+                    log("reconnected")
+                    delay = 20
+                else:
+                    delay = min(delay * 2, 300)
+                    log(f"unreachable, next attempt in {delay}s")
+            except Exception as exc:                   # noqa: BLE001
+                log("keepalive:", exc)
+                delay = min(delay * 2, 300)
+
+    def warm():
+        # Fill the cache once at startup so the first panel open already has
+        # names, supported modes and the device list.
+        if dev.identity:
+            try:
+                dev.refresh()
+                log("cache warm")
+            except Exception as exc:                   # noqa: BLE001
+                log("warm:", exc)
+
+    threading.Thread(target=warm, daemon=True).start()
+    threading.Thread(target=keepalive, daemon=True).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if os.path.exists(SOCKET):
+            os.unlink(SOCKET)
+
+
+if __name__ == "__main__":
+    main()

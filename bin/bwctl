@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""
+bwctl -- Client fuer bwtrayd. Standard library only.
+
+Starts the daemon on demand so callers need not care.
+
+  bwctl state [--refresh]        full state
+  bwctl poll                     fast-changing values only
+  bwctl anc off|on|passthrough|auto|low|high|cycle
+  bwctl bass N | treble N        -60..60 (tenths of a dB)
+  bwctl eqset BASS TREBLE        both in one call
+  bwctl bands a,b,c              multiband EQ
+  bwctl bypass on|off
+  bwctl wearsensor on|off
+  bwctl sleeptimer N
+  bwctl buttonmode anc|voice|anc+voice
+  bwctl scan [SEKUNDEN]          list B&W devices in range
+  bwctl use IDENTITY             select a device and persist it
+  bwctl devices
+  bwctl connect MAC | disconnect MAC
+  bwctl forget MAC --confirm
+  bwctl events | ping
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOCKET = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+    "bwtray.sock")
+
+
+def send(req, autostart=True):
+    for attempt in (1, 2):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(45)
+            s.connect(SOCKET)
+            s.sendall((json.dumps(req) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+            return json.loads(buf.decode() or "{}")
+        except (FileNotFoundError, ConnectionRefusedError):
+            if attempt == 2 or not autostart:
+                return {"ok": False, "error": "bwtrayd is not running"}
+            subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "bwtrayd")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            for _ in range(40):
+                time.sleep(0.25)
+                if os.path.exists(SOCKET):
+                    break
+        except socket.timeout:
+            return {"ok": False, "error": "timeout"}
+    return {"ok": False, "error": "cannot reach bwtrayd"}
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = a[0], a[1:]
+    flags = [x for x in rest if x.startswith("--")]
+    args = [x for x in rest if not x.startswith("--")]
+
+    req = {"cmd": cmd}
+    if cmd == "state":
+        req["refresh"] = "--refresh" in flags
+    elif cmd == "poll":
+        pass
+    elif cmd == "anc":
+        if not args:
+            return err("anc needs a mode")
+        req["mode"] = args[0]
+    elif cmd == "scan":
+        req["seconds"] = int(args[0]) if args else 12
+    elif cmd == "use":
+        if not args:
+            return err("use needs an identity, e.g. d1b57b94")
+        req["identity"] = args[0]
+    elif cmd == "eqset":
+        # bwctl eqset 40 0   -> bass 40, treble 0
+        if len(args) < 2:
+            return err("eqset needs two values: bass treble")
+        req["bass"], req["treble"] = int(args[0]), int(args[1])
+    elif cmd in ("bass", "treble", "sleeptimer"):
+        if not args:
+            return err(f"{cmd} needs a value")
+        req["value"] = int(args[0])
+    elif cmd == "bands":
+        if not args:
+            return err("bands needs a comma list")
+        req["values"] = [int(x) for x in args[0].split(",")]
+    elif cmd in ("bypass", "wearsensor"):
+        if not args or args[0] not in ("on", "off"):
+            return err(f"{cmd} needs on or off")
+        req["on"] = args[0] == "on"
+    elif cmd == "buttonmode":
+        if not args:
+            return err("buttonmode needs a mode")
+        req["mode"] = args[0]
+    elif cmd in ("connect", "disconnect", "forget"):
+        if not args:
+            return err(f"{cmd} needs a MAC")
+        req["mac"] = args[0]
+        if cmd == "forget":
+            req["confirm"] = "--confirm" in flags
+
+    res = send(req, autostart="--no-autostart" not in flags)
+    print(json.dumps(res, indent=None if "--compact" in flags else 2,
+                     ensure_ascii=False))
+    return 0 if res.get("ok", True) and not res.get("error") else 1
+
+
+def err(msg):
+    print(json.dumps({"ok": False, "error": msg}))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

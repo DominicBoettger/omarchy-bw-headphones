@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "dob.bwtray",
+  "name": "B&W Headphones",
+  "version": "1.0.0",
+  "author": "dob",
+  "description": "ANC, equaliser, battery and connections for Bowers & Wilkins Px/Pi headphones",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "B&W Headphones",
+    "description": "Noise cancelling and equaliser for Bowers & Wilkins headphones",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "homepage": "https://github.com/DominicBoettger/omarchy-bw-headphones"
+}
