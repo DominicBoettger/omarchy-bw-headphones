@@ -205,7 +205,9 @@ class Device:
         write_config({"identity": identity.hex()})
         return self.connect()
 
-    def find(self, seconds=8):
+    # 8s missed the device outright in testing; its LE advertisement duty
+    # cycle needs a wider window than that to reliably get caught.
+    def find(self, seconds=20):
         for path, ifaces in self._objects().items():
             d = ifaces.get(I_DEV)
             if d:
@@ -261,6 +263,11 @@ class Device:
             if not props.Get(I_DEV, "Connected"):
                 dev.Connect()
         except dbus.DBusException as e:
+            # The cached path can outlive the object it names -- BlueZ drops
+            # and recreates device objects behind our back. Clearing it here
+            # is what makes the next attempt call find() again instead of
+            # retrying the same dead path forever.
+            self.path = None
             self.state = {"ok": False, "connected": False,
                           "configured": bool(self.identity),
                           "reason": f"connect failed: "
