@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "dob.headphones",
   "name": "B&W Headphones",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "dob",
   "description": "ANC, equaliser, battery and connections for Bowers & Wilkins Px/Pi headphones",
   "kinds": [
