@@ -6,17 +6,19 @@
 // Ear family rather than a shield: this is about hearing, not protection --
 // a shield reads as firewall or antivirus. Deliberately not the headphones
 // family either, because omarchy.audio already uses md-headphones for
-// headphone output and two similar symbols side by side confuse.
+// headphone output and two similar symbols side by side confuse. The one
+// exception is the out-of-range glyph: unreachable headphones are not the
+// audio output either, so the two never sit next to each other.
 //
 // Code points resolved by glyph name from the font, never guessed:
 //   󰩅  md-ear_hearing_off  U+F0A45
 //   󰞍  md-waves            U+F078D
 //   󰟅  md-ear_hearing      U+F07C5
 //   󰍉  md-magnify          U+F0349
+//   󰟎  md-headphones_off   U+F07CE
 function icon(state) {
-  // Only an explicitly confirmed configuration may hide the widget. Unknown
-  // (daemon not up yet) counts as unconfigured -- otherwise there would be
-  // no way left to reach the panel and pick a device.
+  // Unknown (daemon not up yet) counts as unconfigured, so the magnifier
+  // shows and the route into the panel never closes.
   if (state && state.ok) {
     switch (state.anc) {
       case "on":
@@ -27,7 +29,10 @@ function icon(state) {
       default: return "󰟅"             // ear open: outside audible
     }
   }
-  return (state && state.configured === true) ? "" : "󰍉"
+  // Configured but unreachable: crossed-out headphones, dimmed by the
+  // caller. An empty slot would take the panel -- and with it the
+  // device picker -- out of reach until the headphones come back.
+  return (state && state.configured === true) ? "󰟎" : "󰍉"
 }
 
 // Battery lives in the panel only. In the bar it would overflow the 27px

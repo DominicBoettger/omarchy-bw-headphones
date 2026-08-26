@@ -72,7 +72,8 @@ o.bind("SUPER + ALT + N", "Cycle ANC",
 The bar icon reflects the state: an open ear when noise cancelling is off, a
 crossed-out ear when it is active, waves for ambient mode. A magnifier appears
 while no device has been selected. When the selected device is out of range the
-icon disappears.
+icon dims to crossed-out headphones; the panel still opens, so another device
+can be chosen while the current one is away.
 
 ## Command line
 

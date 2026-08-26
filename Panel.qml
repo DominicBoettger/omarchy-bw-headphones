@@ -247,9 +247,10 @@ Panel {
 
   // The bar sizes the slot from these two values. Without them the slot is
   // 0x0 and the widget stays invisible.
-  // Width 0 while the headphones are unreachable, so the widget then takes
-  // up no space in the bar.
-  implicitWidth: (reachable || !configured) ? button.implicitWidth : 0
+  // The slot keeps its width even while the headphones are unreachable: the
+  // panel is the only way to pick another device or drop a pairing, and
+  // hiding the button would lock that away exactly when it is needed.
+  implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
   BarIconButton {
@@ -257,10 +258,16 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.icon
-    // Readable but dimmed while asleep: the display is right, writing is not.
-    opacity: root.st && root.st.standby ? 0.5 : 1.0
+    // Readable but dimmed while asleep or out of range: the display is
+    // right, writing is not. The glyph, not the opacity, says which of the
+    // two it is.
+    opacity: (root.configured && !root.reachable)
+             || (root.st && root.st.standby) ? 0.5 : 1.0
     onPressed: function (b) {
-      if (b === Qt.RightButton) root.cycleAnc()
+      // Nothing to cycle while the headphones are away, so a right click
+      // opens the panel instead -- that is where the reason is written.
+      var away = root.configured && !root.reachable
+      if (b === Qt.RightButton && !away) root.cycleAnc()
       else root.toggle()
     }
   }
